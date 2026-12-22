@@ -110,6 +110,57 @@ def levels(p, call):
             f"Support: {show(below)}\n{plan}")
 
 
+def ema(values, n):
+    out = [values[0]]
+    for v in values[1:]:
+        out.append(out[-1] + 2 / (n + 1) * (v - out[-1]))
+    return out
+
+
+def rsi(values, n=14):
+    changes = [b - a for a, b in zip(values, values[1:])]
+    gain = sum(max(c, 0) for c in changes[:n]) / n
+    loss = sum(max(-c, 0) for c in changes[:n]) / n
+    for c in changes[n:]:
+        gain = (gain * (n - 1) + max(c, 0)) / n
+        loss = (loss * (n - 1) + max(-c, 0)) / n
+    return 100 * gain / (gain + loss) if gain + loss else 50
+
+
+def technical(call):
+    """Daily-chart indicators on completed days of gold futures."""
+    chart = get("https://query1.finance.yahoo.com/v8/finance/chart/GC=F"
+                "?range=1y&interval=1d").json()["chart"]["result"][0]
+    today = datetime.now(timezone.utc).date()
+    closes = [c for t, c in zip(chart["timestamp"], chart["indicators"]["quote"][0]["close"])
+              if c is not None and datetime.fromtimestamp(t, timezone.utc).date() < today]
+    if len(closes) < 60:
+        raise ValueError("not enough price history")
+    close, e20, e50 = closes[-1], ema(closes, 20)[-1], ema(closes, 50)[-1]
+    macd = [a - b for a, b in zip(ema(closes, 12), ema(closes, 26))]
+    momentum = macd[-1] - ema(macd, 9)[-1]
+    strength = rsi(closes)
+
+    trend = 1 if close > e20 > e50 else -1 if close < e20 < e50 else 0
+    macd_vote = 1 if momentum > 0 else -1 if momentum < 0 else 0
+    rsi_vote = 1 if strength > 55 else -1 if strength < 45 else 0
+    score = trend + macd_vote + rsi_vote
+    signal = "UP" if score >= 2 else "DOWN" if score <= -2 else "SIDEWAYS"
+
+    note = " (oversold, bounce risk)" if strength < 30 else \
+           " (overbought, pullback risk)" if strength > 70 else ""
+    if signal != "SIDEWAYS" and signal in call:
+        match = "Technicals and fundamentals agree."
+    else:
+        match = "No clear agreement with fundamentals: be careful."
+    return "\n".join([
+        f"\U0001F4C8 <b>Technical (daily): {signal}</b>",
+        f"{ICON[trend]} Trend: EMA20 ${e20:,.0f}, EMA50 ${e50:,.0f}",
+        f"{ICON[macd_vote]} MACD momentum: {momentum:+.1f}",
+        f"{ICON[rsi_vote]} RSI 14: {strength:.0f}{note}",
+        match])
+
+
 def events():
     data = get("https://nfs.faireconomy.media/ff_calendar_thisweek.json").json()
     return [e for e in data if e["country"] == "USD" and e["impact"] == "High"]
@@ -180,9 +231,15 @@ def check(state):
                 zones = levels(p, call.splitlines()[0])
             except Exception as error:
                 print(f"levels failed: {type(error).__name__}: {error}")
+        tech = None
+        try:
+            tech = technical(call.splitlines()[0])
+        except Exception as error:
+            print(f"technical failed: {type(error).__name__}: {error}")
         parts = [f"\U0001F4C5 <b>GOLD DAILY | {now:%a %d %b %Y}</b>",
                  f"\U0001F4B0 <b>${p:,.2f}</b> per oz" if p else "Price unavailable",
                  call,
+                 tech or "Technical: unavailable",
                  zones or "Levels: unavailable",
                  "\u23f0 <b>Key US events (Addis time)</b>\n"
                  + ("\n".join("\u2022 " + html.escape(event_text(e)) for e in upcoming)
