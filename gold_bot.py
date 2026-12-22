@@ -1,7 +1,7 @@
 """Gold updates to Telegram. Install: pip install requests
 Set TELEGRAM_TOKEN and TELEGRAM_CHAT_ID, then run: python gold_bot.py
 """
-import json, os, time
+import html, json, os, time
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
 import requests
@@ -12,6 +12,7 @@ LOCAL = timezone(timedelta(hours=3))  # Addis Ababa time
 DAILY_HOUR = 8                        # daily report time
 MOVE_ALERT = 0.5                      # alert on this % price move
 STATE_FILE = "state.json"
+ICON = {1: "\U0001F7E2", -1: "\U0001F534", 0: "\u26aa"}
 HEADERS = {"User-Agent": "Mozilla/5.0"}
 
 
@@ -49,19 +50,64 @@ def fred(series):
     return values[-1], values[-1] - values[-2]
 
 
-def analysis():
-    """Simple rule: higher real yields or a stronger dollar usually weigh on gold."""
-    lines = []
-    for name, series in [("US 10Y real yield", "DFII10"), ("US dollar index", "DTWEXBGS")]:
+def direction(p, last_price):
+    """Simple score: each factor votes +1 (up), -1 (down) or 0."""
+    score, used, lines = 0, 0, []
+    if p and last_price:
+        change = (p - last_price) / last_price * 100
+        vote = 1 if change > 0.3 else -1 if change < -0.3 else 0
+        score, used = score + vote, used + 1
+        lines.append(f"{ICON[vote]} Price since last report: {change:+.2f}%")
+    for name, series in [("Real yield (10Y)", "DFII10"), ("US dollar index", "DTWEXBGS")]:
         try:
             value, change = fred(series)
         except Exception as error:
             print(f"analysis failed: {series}: {type(error).__name__}: {error}")
-            lines.append(f"{name}: unavailable")
+            lines.append(f"\u26aa {name}: unavailable")
             continue
-        effect = "negative for gold" if change > 0 else "positive for gold" if change < 0 else "neutral"
-        lines.append(f"{name}: {value:.2f} ({change:+.2f}) = {effect}")
-    return "\n".join(lines)
+        vote = -1 if change > 0 else 1 if change < 0 else 0  # rising = bad for gold
+        score, used = score + vote, used + 1
+        lines.append(f"{ICON[vote]} {name}: {value:.2f} ({change:+.2f})")
+    if used < 2:
+        call = "\u26aa NOT ENOUGH DATA"
+    elif score > 0:
+        call = "\U0001F7E2 UP (bullish)"
+    elif score < 0:
+        call = "\U0001F534 DOWN (bearish)"
+    else:
+        call = "\u26aa SIDEWAYS (mixed)"
+    return "\n".join([f"<b>DIRECTION: {call}</b>", f"Score {score:+d} from {used} factors"] + lines)
+
+
+def levels(p, call):
+    """Support/resistance from daily gold futures, shifted to match the spot price."""
+    chart = get("https://query1.finance.yahoo.com/v8/finance/chart/GC=F"
+                "?range=3mo&interval=1d").json()["chart"]["result"][0]
+    q = chart["indicators"]["quote"][0]
+    days = [d for d in zip(chart["timestamp"], q["high"], q["low"], q["close"]) if None not in d]
+    today = datetime.now(timezone.utc).date()
+    days = [d for d in days if datetime.fromtimestamp(d[0], timezone.utc).date() < today][-20:]
+    shift = p - chart["meta"]["regularMarketPrice"]  # futures minus spot gap
+    _, high, low, close = days[-1]
+    pivot = (high + low + close) / 3
+    found = [pivot, 2 * pivot - low, 2 * pivot - high,
+             pivot + high - low, pivot - (high - low),
+             max(d[1] for d in days), min(d[2] for d in days)]
+    found = [x + shift for x in found]
+    above = sorted(x for x in found if x > p)[:2]
+    below = sorted((x for x in found if x < p), reverse=True)[:2]
+
+    def show(values):
+        return " | ".join(f"${x:,.0f}" for x in values) or "none nearby"
+
+    if "UP" in call and above:
+        plan = f"Fundamentals lean up: a break above ${above[0]:,.0f} would support this."
+    elif "DOWN" in call and below:
+        plan = f"Fundamentals lean down: a break below ${below[0]:,.0f} would support this."
+    else:
+        plan = "No clear fundamental lean: wait for a break of either side."
+    return (f"\U0001F4CA <b>Levels</b>\nResistance: {show(above)}\n"
+            f"Support: {show(below)}\n{plan}")
 
 
 def events():
@@ -77,7 +123,8 @@ def event_text(e):
 
 def send(text):
     requests.post(f"https://api.telegram.org/bot{TOKEN}/sendMessage",
-                  data={"chat_id": CHAT_ID, "text": text[:4000]},
+                  data={"chat_id": CHAT_ID, "text": text, "parse_mode": "HTML",
+                        "disable_web_page_preview": True},
                   timeout=30).raise_for_status()
 
 
@@ -116,16 +163,36 @@ def check(state):
             warned.append(key)
 
     today = now.date().isoformat()
-    if now.hour >= DAILY_HOUR and state.get("daily") != today:
-        parts = [f"GOLD DAILY {today}",
-                 f"Price: ${p:,.2f}/oz" if p else "Price: unavailable",
-                 safe(analysis) or "Analysis: unavailable",
-                 "High-impact USD events this week:",
-                 "\n".join(map(event_text, calendar)) or "None found",
-                 "News:"]
-        parts += [f"- {t}\n{link}" for t, link in (safe(news) or [])]
+    manual = os.getenv("GITHUB_EVENT_NAME") == "workflow_dispatch"  # Run workflow button
+    if manual or (now.hour >= DAILY_HOUR and state.get("daily") != today):
+        upcoming = [e for e in calendar if datetime.fromisoformat(e["date"]) > now]
+        links = []
+        for title, link in (safe(news) or []):
+            headline, _, source = (title or "News").rpartition(" - ")
+            headline = headline or source
+            if len(headline) > 60:
+                headline = headline[:57] + "..."
+            links.append(f'\u2022 <a href="{html.escape(link)}">{html.escape(headline)}</a>')
+        call = direction(p, state.get("daily_price"))
+        zones = None
+        if p:
+            try:
+                zones = levels(p, call.splitlines()[0])
+            except Exception as error:
+                print(f"levels failed: {type(error).__name__}: {error}")
+        parts = [f"\U0001F4C5 <b>GOLD DAILY | {now:%a %d %b %Y}</b>",
+                 f"\U0001F4B0 <b>${p:,.2f}</b> per oz" if p else "Price unavailable",
+                 call,
+                 zones or "Levels: unavailable",
+                 "\u23f0 <b>Key US events (Addis time)</b>\n"
+                 + ("\n".join("\u2022 " + html.escape(event_text(e)) for e in upcoming)
+                    or "None found"),
+                 "\U0001F4F0 <b>News</b>\n" + ("\n".join(links) or "Unavailable"),
+                 "<i>Rule-based estimate, not financial advice.</i>"]
         send("\n\n".join(parts))
         state["daily"] = today
+        if p:
+            state["daily_price"] = p
 
 
 if __name__ == "__main__":
