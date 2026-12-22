@@ -34,7 +34,12 @@ def news():
 
 def fred(series):
     """Latest value and the change from the one before."""
-    text = get(f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={series}").text
+    # no browser User-Agent here; only ask for recent data
+    start = (datetime.now(LOCAL) - timedelta(days=60)).date()
+    r = requests.get("https://fred.stlouisfed.org/graph/fredgraph.csv",
+                     params={"id": series, "cosd": start}, timeout=60)
+    r.raise_for_status()
+    text = r.text
     values = []
     for line in text.strip().splitlines()[1:]:
         try:
@@ -48,7 +53,12 @@ def analysis():
     """Simple rule: higher real yields or a stronger dollar usually weigh on gold."""
     lines = []
     for name, series in [("US 10Y real yield", "DFII10"), ("US dollar index", "DTWEXBGS")]:
-        value, change = fred(series)
+        try:
+            value, change = fred(series)
+        except Exception as error:
+            print(f"analysis failed: {series}: {type(error).__name__}: {error}")
+            lines.append(f"{name}: unavailable")
+            continue
         effect = "negative for gold" if change > 0 else "positive for gold" if change < 0 else "neutral"
         lines.append(f"{name}: {value:.2f} ({change:+.2f}) = {effect}")
     return "\n".join(lines)
