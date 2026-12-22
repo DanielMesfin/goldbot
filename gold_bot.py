@@ -1,7 +1,7 @@
 """Gold updates to Telegram. Install: pip install requests
 Set TELEGRAM_TOKEN and TELEGRAM_CHAT_ID, then run: python gold_bot.py
 """
-import html, json, os, time
+import html, json, os, re, time
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
 import requests
@@ -26,11 +26,11 @@ def price():
     return float(get("https://api.gold-api.com/price/XAU").json()["price"])
 
 
-def news():
+def news(limit=5):
     url = ("https://news.google.com/rss/search?q=gold+price+OR+XAUUSD+OR+"
            "Federal+Reserve+when:1d&hl=en-US&gl=US&ceid=US:en")
     items = ET.fromstring(get(url).content).findall(".//item")
-    return [(i.findtext("title"), i.findtext("link")) for i in items[:5]]
+    return [(i.findtext("title"), i.findtext("link")) for i in items[:limit]]
 
 
 def fred(series):
@@ -187,6 +187,39 @@ def safe(fn):
         return None
 
 
+KEYWORDS = re.compile(r"\b(fed|fomc|powell|inflation|cpi|pce|payrolls?|jobs|rates?|yields?|"
+                      r"dollar|central banks?|tariffs?|war|sanctions|etf)\b", re.I)
+
+
+def fundamental_alerts(state):
+    """Push new headlines and new economic data as soon as a run sees them."""
+    items = safe(lambda: news(30))
+    if items:
+        seen = state.get("seen")
+        fresh = [(t, u) for t, u in items if t and KEYWORDS.search(t) and t not in (seen or [])]
+        if seen is not None and fresh:  # first run only remembers, to avoid a flood
+            send("\U0001F6A8 <b>New fundamental news</b>\n" + "\n".join(
+                f'\u2022 <a href="{html.escape(u)}">{html.escape(t[:70])}</a>'
+                for t, u in fresh[:3]))
+            fresh = fresh[:3]  # the rest go in the next run
+        state["seen"] = ((seen or []) + [t for t, _ in fresh])[-300:]
+
+    if time.time() - state.get("data_at", 0) < 3600 * 3:
+        return
+    state["data_at"] = time.time()
+    for name, series in [("US real yield (10Y)", "DFII10"), ("US dollar index", "DTWEXBGS")]:
+        try:
+            value, change = fred(series)
+        except Exception as error:
+            print(f"data alert failed: {series}: {type(error).__name__}")
+            continue
+        old = state.get(series)
+        if old is not None and round(value, 4) != old:
+            effect = "bad for gold" if value > old else "good for gold"
+            send(f"\U0001F4E2 <b>New data: {name}</b>\n{old:.2f} \u2192 {value:.2f} ({effect})")
+        state[series] = round(value, 4)
+
+
 def check(state):
     now = datetime.now(LOCAL)
     p = safe(price)
@@ -212,6 +245,8 @@ def check(state):
         if 0 < minutes <= 60 and key not in warned:
             send("Event within 1 hour:\n" + event_text(e))
             warned.append(key)
+
+    fundamental_alerts(state)
 
     today = now.date().isoformat()
     manual = os.getenv("GITHUB_EVENT_NAME") == "workflow_dispatch"  # Run workflow button
