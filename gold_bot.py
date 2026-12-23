@@ -3,7 +3,7 @@
 Needs: pip install requests pypdf
 Set TELEGRAM_TOKEN and TELEGRAM_CHAT_ID, then run: python goldbot.py
 """
-import hmac, html, io, json, os, re, sqlite3, threading, time
+import hmac, html, io, json, os, re, sqlite3, threading, time, traceback
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -574,8 +574,13 @@ def commands(p, state, wait=0):
             try:
                 handle(message, state)
             except Exception as error:
-                print(f"command failed: {type(error).__name__}")
-                reply("That did not work. Check the log.")
+                lines = [f.lineno for f in traceback.extract_tb(error.__traceback__)
+                         if f.filename == __file__]
+                # only the type and line numbers: error text could contain the token
+                problem = (f"{message.get('text', 'file')[:30]} failed: "
+                           f"{type(error).__name__}, lines {lines}")
+                print(problem)
+                reply(html.escape(problem))
 
 
 class Webhook(BaseHTTPRequestHandler):
