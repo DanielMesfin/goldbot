@@ -220,6 +220,118 @@ def fundamental_alerts(state):
         state[series] = round(value, 4)
 
 
+def candles(rng, interval):
+    chart = get("https://query1.finance.yahoo.com/v8/finance/chart/GC=F"
+                f"?range={rng}&interval={interval}").json()["chart"]["result"][0]
+    q = chart["indicators"]["quote"][0]
+    rows = zip(chart["timestamp"], q["high"], q["low"], q["close"], q["volume"])
+    return [r for r in rows if None not in r], chart["meta"]["regularMarketPrice"]
+
+
+def volume_profile(bars, bins=40):
+    """Approximate POC and 70% value area: each candle's volume is spread over its range."""
+    low, high = min(b[2] for b in bars), max(b[1] for b in bars)
+    size = (high - low) / bins or 1
+    profile = [0.0] * bins
+    for _, h, l, _, v in bars:
+        first, last = int((l - low) / size), min(int((h - low) / size), bins - 1)
+        first = min(first, last)
+        for k in range(first, last + 1):
+            profile[k] += v / (last - first + 1)
+    poc = profile.index(max(profile))
+    a, b, area = poc, poc, profile[poc]
+    while area < 0.7 * sum(profile) and (a > 0 or b < bins - 1):
+        down = profile[a - 1] if a > 0 else -1
+        up = profile[b + 1] if b < bins - 1 else -1
+        if up >= down:
+            b, area = b + 1, area + up
+        else:
+            a, area = a - 1, area + down
+    return low + (poc + 0.5) * size, low + (b + 1) * size, low + a * size  # POC, VAH, VAL
+
+
+def signal(p, state):
+    """BUY / SELL / WAIT from D1 trend, H1 profile, VWAP, RSI, news and fundamentals."""
+    hours, market = candles("1mo", "60m")
+    days, _ = candles("1y", "1d")
+    if time.time() - hours[-1][0] > 3 * 3600:
+        return "WAIT", "\u23f8 <b>SIGNAL: WAIT</b>\nMarket closed or data is old."
+    shift = p - market  # futures minus spot
+    done, last = hours[:-1], hours[-2][3]  # completed candles only
+    recent = done[-120:]
+    poc, vah, val = volume_profile(recent)
+    vwap = sum((h + l + c) / 3 * v for _, h, l, c, v in recent) / (sum(r[4] for r in recent) or 1)
+    atr = sum(max(b[1] - b[2], abs(b[1] - a[3]), abs(b[2] - a[3]))
+              for a, b in zip(done[-15:], done[-14:])) / 14
+    strength = rsi([b[3] for b in done])
+    today = datetime.now(timezone.utc).date()
+    daily = [d for d in days if datetime.fromtimestamp(d[0], timezone.utc).date() < today]
+    trend_up = daily[-1][3] > ema([d[3] for d in daily], 50)[-1]
+    prev_high, prev_low = daily[-1][1], daily[-1][2]
+
+    candle, before = done[-1], done[-21:-1]
+    top, bottom = max(b[1] for b in before), min(b[2] for b in before)
+    if candle[1] > top and last < top:
+        structure = "Liquidity sweep above recent high (rejection)"
+    elif candle[2] < bottom and last > bottom:
+        structure = "Liquidity sweep below recent low (rejection)"
+    elif last > top:
+        structure = "Break of structure UP"
+    elif last < bottom:
+        structure = "Break of structure DOWN"
+    else:
+        structure = "Inside recent range"
+
+    soon = any(-1 < (datetime.fromisoformat(e["date"]) - datetime.now(LOCAL)).total_seconds() / 3600 < 4
+               for e in state.get("calendar", []))
+    fund = direction(p, state.get("daily_price")).splitlines()[0]
+    side = "WAIT"
+    if trend_up and last > poc and last > vwap and 50 < strength < 70 and "DOWN" not in fund:
+        side = "BUY"
+    if not trend_up and last < poc and last < vwap and 30 < strength < 50 and "UP" not in fund:
+        side = "SELL"
+    why = "All checks agree." if side != "WAIT" else "Checks do not agree."
+    if soon:
+        side, why = "WAIT", "High-impact US event close."
+    if "calendar" not in state or "NOT ENOUGH" in fund:
+        side, why = "WAIT", "Important data is missing."
+
+    lines = [f"\U0001F3AF <b>SIGNAL: {side}</b>", why]
+    if side != "WAIT":
+        sign = 1 if side == "BUY" else -1
+        lines += [f"Entry: ${p:,.0f}", f"Stop loss: ${p - sign * 1.5 * atr:,.0f}",
+                  f"Take profit: ${p + sign * 3 * atr:,.0f}", "Risk at most 0.5% (reward/risk 1:2)"]
+    lines += [f"D1 trend: {'up' if trend_up else 'down'} | H1 RSI: {strength:.0f}",
+              f"POC ${poc + shift:,.0f} | VAH ${vah + shift:,.0f} | VAL ${val + shift:,.0f}",
+              f"VWAP ${vwap + shift:,.0f} | ATR ${atr:,.0f}",
+              f"Previous day: high ${prev_high + shift:,.0f}, low ${prev_low + shift:,.0f}",
+              structure, "<i>Untested signal, not financial advice. No auto trading.</i>"]
+    return side, "\n".join(lines)
+
+
+def commands(p, state):
+    """Answer messages from your own chat (on the next run)."""
+    url = f"https://api.telegram.org/bot{TOKEN}/getUpdates?offset={state.get('offset', 0)}"
+    for update in requests.get(url, timeout=30).json().get("result", []):
+        state["offset"] = update["update_id"] + 1
+        message = update.get("message", {})
+        if str(message.get("chat", {}).get("id")) != CHAT_ID:
+            continue
+        command = message.get("text", "").split("@")[0].strip().lower()
+        if command == "/gold":
+            result = safe(lambda: signal(p, state)) if p else None
+            send(result[1] if result else "Analysis unavailable right now.")
+        elif command == "/news":
+            send("\n".join(f'\u2022 <a href="{html.escape(u)}">{html.escape(t[:70])}</a>'
+                           for t, u in safe(news) or []) or "News unavailable.")
+        elif command == "/risk":
+            send("Risk at most 0.5% per trade. Stop trading for the day after losing 1%.\n"
+                 "Size = money at risk / (stop distance x value of $1 move per lot, from your broker).")
+        elif command in ("/start", "/help"):
+            send("/gold analysis and signal\n/news latest news\n/risk risk rules\n"
+                 "Replies can take 15 minutes or more.")
+
+
 def check(state):
     now = datetime.now(LOCAL)
     p = safe(price)
@@ -247,6 +359,13 @@ def check(state):
             warned.append(key)
 
     fundamental_alerts(state)
+
+    safe(lambda: commands(p, state))
+    result = safe(lambda: signal(p, state)) if p else None
+    if result and result[0] != state.get("signal"):
+        if result[0] != "WAIT":
+            send(result[1])
+        state["signal"] = result[0]
 
     today = now.date().isoformat()
     manual = os.getenv("GITHUB_EVENT_NAME") == "workflow_dispatch"  # Run workflow button
