@@ -175,10 +175,18 @@ def event_text(e):
             f"(forecast {e.get('forecast') or '-'}, previous {e.get('previous') or '-'})")
 
 
+BUTTONS = {"📊 Gold": "/gold", "📰 News": "/news", "🎯 Signals": "/signals",
+           "🧪 Backtest": "/backtest", "🛡 Risk": "/risk", "❓ Help": "/help",
+           "🔔 Alerts on": "/settings alerts on", "🔕 Alerts off": "/settings alerts off"}
+names = list(BUTTONS)
+KEYBOARD = json.dumps({"keyboard": [names[0:3], names[3:6], names[6:]],
+                       "resize_keyboard": True, "is_persistent": True})
+
+
 def reply(text):
     requests.post(f"https://api.telegram.org/bot{TOKEN}/sendMessage",
                   data={"chat_id": CHAT_ID, "text": text, "parse_mode": "HTML",
-                        "disable_web_page_preview": True},
+                        "disable_web_page_preview": True, "reply_markup": KEYBOARD},
                   timeout=30).raise_for_status()
 
 
@@ -525,13 +533,14 @@ def read_file(doc):
 def handle(message, state):
     if "document" in message:
         return learn(*read_file(message["document"]))
-    command, _, rest = message.get("text", "").strip().partition(" ")
+    text = message.get("text", "").strip()
+    command, _, rest = BUTTONS.get(text, text).partition(" ")
     command = command.split("@")[0].lower()
     if command == "/gold":
         _, text = signal(price(), state)
-        news = safe(lambda: news(3)) or []
+        headlines = safe(lambda: news(3)) or []
         reply(text + "\n\n<b>News</b>\n" + "\n".join(
-            f'• <a href="{html.escape(u)}">{html.escape(t[:70])}</a>' for t, u in news))
+            f'• <a href="{html.escape(u)}">{html.escape(t[:70])}</a>' for t, u in headlines))
     elif command == "/news":
         reply("\n".join(f'• <a href="{html.escape(u)}">{html.escape(t[:70])}</a>'
                         for t, u in news()))
@@ -569,6 +578,9 @@ def commands(p, state, wait=0):
                            "timeout": wait}, timeout=wait + 30).json().get("result", [])
     for update in updates:
         state["offset"] = update["update_id"] + 1
+        # tell Telegram now, so this message is never delivered again
+        requests.get(f"{API}/getUpdates", params={"offset": state["offset"], "limit": 1},
+                     timeout=30)
         message = update.get("message", {})
         if str(message.get("chat", {}).get("id")) == CHAT_ID:
             try:
