@@ -180,7 +180,8 @@ BUTTONS = {"📊 Gold": "/gold", "📰 News": "/news", "🎯 Signals": "/signals
            "🔔 Alerts on": "/settings alerts on", "🔕 Alerts off": "/settings alerts off"}
 names = list(BUTTONS)
 KEYBOARD = json.dumps({"keyboard": [names[0:3], names[3:6], names[6:]],
-                       "resize_keyboard": True, "is_persistent": True})
+                       "resize_keyboard": True, "is_persistent": True,
+                       "input_field_placeholder": "Tap a button below"})
 
 
 def reply(text):
@@ -567,8 +568,7 @@ def handle(message, state):
     elif command == "/risk":
         reply("Risk at most 0.5% per trade. Stop for the day after losing 1%.")
     else:
-        reply("/gold /news /signals /backtest /risk /settings\n/learn text, /ask word, "
-              "or send a PDF, TXT or SRT file")
+        reply("Tap a button below. You can also send a PDF, TXT or SRT file.")
 
 
 def commands(p, state, wait=0):
@@ -576,13 +576,17 @@ def commands(p, state, wait=0):
         track(p)
     updates = requests.get(f"{API}/getUpdates", params={"offset": state.get("offset", 0),
                            "timeout": wait}, timeout=wait + 30).json().get("result", [])
+    answered = set()
     for update in updates:
         state["offset"] = update["update_id"] + 1
         # tell Telegram now, so this message is never delivered again
         requests.get(f"{API}/getUpdates", params={"offset": state["offset"], "limit": 1},
                      timeout=30)
         message = update.get("message", {})
-        if str(message.get("chat", {}).get("id")) == CHAT_ID:
+        key = message.get("text") or message.get("document", {}).get("file_id")
+        fresh = time.time() - message.get("date", 0) < 6 * 3600  # skip very old ones
+        if str(message.get("chat", {}).get("id")) == CHAT_ID and fresh and key not in answered:
+            answered.add(key)
             try:
                 handle(message, state)
             except Exception as error:
