@@ -1,9 +1,12 @@
-"""Gold updates to Telegram. Install: pip install requests
-Set TELEGRAM_TOKEN and TELEGRAM_CHAT_ID, then run: python gold_bot.py
+"""Gold bot: Telegram updates, analysis and signals. No automatic trading.
+
+Needs: pip install requests pypdf
+Set TELEGRAM_TOKEN and TELEGRAM_CHAT_ID, then run: python goldbot.py
 """
-import html, json, os, re, time
+import hmac, html, io, json, os, re, sqlite3, threading, time
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import requests
 
 TOKEN = os.environ["TELEGRAM_TOKEN"]
@@ -172,7 +175,7 @@ def event_text(e):
             f"(forecast {e.get('forecast') or '-'}, previous {e.get('previous') or '-'})")
 
 
-def send(text):
+def reply(text):
     requests.post(f"https://api.telegram.org/bot{TOKEN}/sendMessage",
                   data={"chat_id": CHAT_ID, "text": text, "parse_mode": "HTML",
                         "disable_web_page_preview": True},
@@ -250,7 +253,7 @@ def volume_profile(bars, bins=40):
     return low + (poc + 0.5) * size, low + (b + 1) * size, low + a * size  # POC, VAH, VAL
 
 
-def signal(p, state):
+def base_signal(p, state):
     """BUY / SELL / WAIT from D1 trend, H1 profile, VWAP, RSI, news and fundamentals."""
     hours, market = candles("1mo", "60m")
     days, _ = candles("1y", "1d")
@@ -307,29 +310,6 @@ def signal(p, state):
               f"Previous day: high ${prev_high + shift:,.0f}, low ${prev_low + shift:,.0f}",
               structure, "<i>Untested signal, not financial advice. No auto trading.</i>"]
     return side, "\n".join(lines)
-
-
-def commands(p, state):
-    """Answer messages from your own chat (on the next run)."""
-    url = f"https://api.telegram.org/bot{TOKEN}/getUpdates?offset={state.get('offset', 0)}"
-    for update in requests.get(url, timeout=30).json().get("result", []):
-        state["offset"] = update["update_id"] + 1
-        message = update.get("message", {})
-        if str(message.get("chat", {}).get("id")) != CHAT_ID:
-            continue
-        command = message.get("text", "").split("@")[0].strip().lower()
-        if command == "/gold":
-            result = safe(lambda: signal(p, state)) if p else None
-            send(result[1] if result else "Analysis unavailable right now.")
-        elif command == "/news":
-            send("\n".join(f'\u2022 <a href="{html.escape(u)}">{html.escape(t[:70])}</a>'
-                           for t, u in safe(news) or []) or "News unavailable.")
-        elif command == "/risk":
-            send("Risk at most 0.5% per trade. Stop trading for the day after losing 1%.\n"
-                 "Size = money at risk / (stop distance x value of $1 move per lot, from your broker).")
-        elif command in ("/start", "/help"):
-            send("/gold analysis and signal\n/news latest news\n/risk risk rules\n"
-                 "Replies can take 15 minutes or more.")
 
 
 def check(state):
@@ -406,20 +386,239 @@ def check(state):
             state["daily_price"] = p
 
 
+db = sqlite3.connect("gold.db")
+db.executescript("""
+create table if not exists signals(at text default current_timestamp, side text,
+  entry real, sl real, tp real, result real);
+create table if not exists notes(source text, text text);
+create table if not exists settings(key text primary key, value text);""")
+API = f"https://api.telegram.org/bot{TOKEN}"
+
+
+def send(text):  # automatic messages can be muted; command replies cannot
+    if db.execute("select value from settings where key='alerts'").fetchone() != ("off",):
+        reply(text)
+
+
+def extras(bars):
+    lines = []
+    for k in range(len(bars) - 1, 1, -1):  # latest Fair Value Gap (3 candles)
+        a, c, later = bars[k - 2], bars[k], bars[k + 1:]
+        if c[2] > a[1] and all(b[2] > a[1] for b in later):
+            lines.append(f"Open bullish FVG: {a[1]:,.0f}-{c[2]:,.0f}")
+            break
+        if c[1] < a[2] and all(b[1] < a[2] for b in later):
+            lines.append(f"Open bearish FVG: {c[1]:,.0f}-{a[2]:,.0f}")
+            break
+    highs, lows = [], []
+    for k in range(2, len(bars) - 2):  # swing points
+        window = bars[k - 2:k + 3]
+        if bars[k][1] == max(b[1] for b in window):
+            highs.append(bars[k][1])
+        if bars[k][2] == min(b[2] for b in window):
+            lows.append(bars[k][2])
+    if len(highs) > 1 and len(lows) > 1:
+        last = bars[-1][3]
+        if highs[-1] < highs[-2] and lows[-1] < lows[-2] and last > highs[-1]:
+            lines.append("CHoCH: possible turn UP")
+        elif highs[-1] > highs[-2] and lows[-1] > lows[-2] and last < lows[-1]:
+            lines.append("CHoCH: possible turn DOWN")
+    low, high = min(b[2] for b in bars), max(b[1] for b in bars)
+    size = (high - low) / 20 or 1
+    volume = [0.0] * 20
+    for b in bars:
+        volume[min(int(((b[1] + b[2] + b[3]) / 3 - low) / size), 19)] += b[4]
+    ranked = sorted(range(20), key=volume.__getitem__)
+    node = lambda ks: ", ".join(f"{low + (k + .5) * size:,.0f}" for k in ks)
+    lines += [f"High volume nodes: {node(ranked[-3:])}", f"Low volume nodes: {node(ranked[1:4])}"]
+    return "\n".join(lines)
+
+
+def signal(p, state):
+    side, text = base_signal(p, state)
+    try:
+        bars, market = candles("1mo", "60m")
+        shift = p - market
+        bars = [(t, h + shift, l + shift, c + shift, v) for t, h, l, c, v in bars[:-1][-120:]]
+        text += "\n\n" + extras(bars)
+    except Exception as error:
+        print(f"extras failed: {type(error).__name__}")
+    open_trade = db.execute("select 1 from signals where result is null").fetchone()
+    if side != "WAIT" and not open_trade:  # one simulated trade at a time
+        value = lambda label: float(text.split(label + ": $")[1].split("\n")[0].replace(",", ""))
+        db.execute("insert into signals(side,entry,sl,tp) values(?,?,?,?)",
+                   (side, p, value("Stop loss"), value("Take profit")))
+        db.commit()
+    return side, text
+
+
+def track(p):
+    for row, side, sl, tp in db.execute(
+            "select rowid,side,sl,tp from signals where result is null").fetchall():
+        sign = 1 if side == "BUY" else -1
+        result = 2 if (p - tp) * sign >= 0 else -1 if (p - sl) * sign <= 0 else None
+        if result:
+            db.execute("update signals set result=? where rowid=?", (result, row))
+            db.commit()
+            send(f"Signal closed: {side} {result:+d}R")
+
+
+def backtest():
+    """Technical rules only: news and fundamentals are not replayed."""
+    bars = candles("6mo", "60m")[0]
+    days = candles("2y", "1d")[0]
+    trades, busy = [], 0
+    for i in range(120, len(bars) - 1):
+        if i < busy:
+            continue
+        recent, last = bars[i - 119:i + 1], bars[i][3]
+        past = [d[3] for d in days if d[0] < bars[i][0] - 86400]
+        up = past[-1] > ema(past, 50)[-1]
+        poc = volume_profile(recent)[0]
+        vwap = sum((b[1] + b[2] + b[3]) / 3 * b[4] for b in recent) / (sum(b[4] for b in recent) or 1)
+        strength = rsi([b[3] for b in recent])
+        if up and last > max(poc, vwap) and 50 < strength < 70:
+            sign = 1
+        elif not up and last < min(poc, vwap) and 30 < strength < 50:
+            sign = -1
+        else:
+            continue
+        atr = sum(b[1] - b[2] for b in recent[-14:]) / 14
+        for j in range(i + 1, len(bars)):
+            worst, best = (bars[j][2], bars[j][1])[::sign]
+            if (worst - last) * sign <= -1.5 * atr:  # both hit: count the loss
+                result = -1
+            elif (best - last) * sign >= 3 * atr:
+                result = 2
+            else:
+                continue
+            trades.append(result - 0.05)  # rough trading cost
+            busy = j + 1
+            break
+        else:
+            break
+    if not trades:
+        return "Backtest: no completed trades."
+    wins = sum(t > 0 for t in trades)
+    return (f"Backtest (about 6 months): {len(trades)} trades, {wins / len(trades):.0%} wins, "
+            f"total {sum(trades):+.1f}R. Past results do not predict the future.")
+
+
+def learn(source, text):
+    parts = [text[i:i + 600] for i in range(0, len(text), 600)]
+    db.executemany("insert into notes values(?,?)", [(source, x) for x in parts])
+    db.commit()
+    reply(f"Saved {len(parts)} note(s). Search them with /ask word")
+
+
+def read_file(doc):
+    path = requests.get(f"{API}/getFile", params={"file_id": doc["file_id"]},
+                        timeout=30).json()["result"]["file_path"]
+    data = requests.get(f"https://api.telegram.org/file/bot{TOKEN}/{path}", timeout=60).content
+    name = doc.get("file_name", "file")
+    if name.lower().endswith(".pdf"):
+        from pypdf import PdfReader
+        return name, " ".join(page.extract_text() or "" for page in PdfReader(io.BytesIO(data)).pages)
+    return name, data.decode("utf-8", "ignore")  # .txt, .srt video transcripts
+
+
+def handle(message, state):
+    if "document" in message:
+        return learn(*read_file(message["document"]))
+    command, _, rest = message.get("text", "").strip().partition(" ")
+    command = command.split("@")[0].lower()
+    if command == "/gold":
+        _, text = signal(price(), state)
+        news = safe(lambda: news(3)) or []
+        reply(text + "\n\n<b>News</b>\n" + "\n".join(
+            f'• <a href="{html.escape(u)}">{html.escape(t[:70])}</a>' for t, u in news))
+    elif command == "/news":
+        reply("\n".join(f'• <a href="{html.escape(u)}">{html.escape(t[:70])}</a>'
+                        for t, u in news()))
+    elif command == "/signals":
+        rows = db.execute("select at,side,entry,result from signals order by rowid desc limit 10").fetchall()
+        done = [r[0] for r in db.execute("select result from signals where result is not null")]
+        reply("\n".join(f"{a[:16]} {s} {e:,.0f}: {'open' if r is None else f'{r:+.0f}R'}"
+                        for a, s, e, r in rows) + f"\nClosed: {len(done)}, total {sum(done):+.0f}R"
+              if rows else "No signals yet.")
+    elif command == "/settings":
+        if rest in ("alerts on", "alerts off"):
+            db.execute("insert or replace into settings values('alerts',?)", (rest.split()[1],))
+            db.commit()
+        reply("Use /settings alerts on or /settings alerts off. Saved.")
+    elif command == "/learn" and rest:
+        learn("note", rest)
+    elif command == "/ask" and rest:
+        found = db.execute("select source,text from notes where text like ? limit 3",
+                           (f"%{rest}%",)).fetchall()
+        reply("\n\n".join(f"<b>{html.escape(s)}</b>: {html.escape(t[:500])}" for s, t in found)
+              or "Nothing found in your notes.")
+    elif command == "/backtest":
+        reply(backtest())
+    elif command == "/risk":
+        reply("Risk at most 0.5% per trade. Stop for the day after losing 1%.")
+    else:
+        reply("/gold /news /signals /backtest /risk /settings\n/learn text, /ask word, "
+              "or send a PDF, TXT or SRT file")
+
+
+def commands(p, state, wait=0):
+    if p:
+        track(p)
+    updates = requests.get(f"{API}/getUpdates", params={"offset": state.get("offset", 0),
+                           "timeout": wait}, timeout=wait + 30).json().get("result", [])
+    for update in updates:
+        state["offset"] = update["update_id"] + 1
+        message = update.get("message", {})
+        if str(message.get("chat", {}).get("id")) == CHAT_ID:
+            try:
+                handle(message, state)
+            except Exception as error:
+                print(f"command failed: {type(error).__name__}")
+                reply("That did not work. Check the log.")
+
+
+class Webhook(BaseHTTPRequestHandler):
+    last = {}
+
+    def do_POST(self):
+        try:
+            body = json.loads(self.rfile.read(min(int(self.headers["Content-Length"]), 2000)))
+            ok = (self.path == "/webhook/tradingview" and body["symbol"] == "XAUUSD"
+                  and body["side"] in ("BUY", "SELL") and hmac.compare_digest(
+                      str(body["secret"]).encode(), os.environ["WEBHOOK_SECRET"].encode()))
+        except Exception:
+            ok = False
+        self.send_response(200 if ok else 403)
+        self.end_headers()
+        if ok and time.time() - self.last.get(body["side"], 0) > 300:  # no duplicates
+            self.last[body["side"]] = time.time()
+            reply(f"TradingView alert: {body['side']} XAUUSD (check with /gold)")
+
+
 if __name__ == "__main__":
     state = {}
     if os.path.exists(STATE_FILE):
         with open(STATE_FILE) as f:
             state = json.load(f)
+    once = os.getenv("RUN_ONCE")
+    if os.getenv("WEBHOOK_SECRET") and not once:
+        server = HTTPServer(("127.0.0.1", 8000), Webhook)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+    checked = 0
     while True:
         try:
-            check(state)
+            if time.time() - checked > 300:
+                checked = time.time()
+                check(state)
+            elif not once:
+                commands(None, state, wait=50)  # near-instant replies
             with open(STATE_FILE, "w") as f:
                 json.dump(state, f)
         except Exception as error:
-            print(f"Check failed: {type(error).__name__}")  # keeps token out of logs
-            if os.getenv("RUN_ONCE"):
+            print(f"Check failed: {type(error).__name__}")
+            if once:
                 raise SystemExit(1)
-        if os.getenv("RUN_ONCE"):  # GitHub Actions: one check, then stop
+            time.sleep(30)
+        if once:
             break
-        time.sleep(300)
