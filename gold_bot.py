@@ -177,7 +177,7 @@ def event_text(e):
 
 BUTTONS = {"📊 Gold": "/gold", "📰 News": "/news", "🎯 Signals": "/signals",
            "🧪 Backtest": "/backtest", "🛡 Risk": "/risk", "❓ Help": "/help",
-           "🔔 Alerts on": "/settings alerts on", "🔕 Alerts off": "/settings alerts off"}
+           "🧠 Mindset": "/mind", "🔔 Alerts on": "/settings alerts on", "🔕 Alerts off": "/settings alerts off"}
 names = list(BUTTONS)
 KEYBOARD = json.dumps({"keyboard": [names[0:3], names[3:6], names[6:]],
                        "resize_keyboard": True, "is_persistent": True,
@@ -327,23 +327,49 @@ def base_signal(p, state):
     return side, "\n".join(lines)
 
 
+def flush(state):
+    """Send queued alerts; keep them for next time if the network fails."""
+    queue = state.get("pending_updates", [])
+    while queue:
+        try:
+            send(queue[0])
+        except Exception as error:
+            print(f"Telegram update failed: {type(error).__name__}")
+            if getattr(getattr(error, "response", None), "status_code", 0) != 400:
+                break  # temporary problem: try again later
+        queue.pop(0)
+
+
+def mood(p):
+    """Our own 0-100 estimate: RSI and position in the 20-day range."""
+    bars, market = candles("3mo", "1d")
+    closes = [b[3] for b in bars[:-1]] + [market]
+    low, high = min(b[2] for b in bars[-20:]), max(b[1] for b in bars[-20:])
+    position = 100 * (market - low) / ((high - low) or 1)
+    score = round(min(max((rsi(closes) + position) / 2, 0), 100))
+    label = "Fear" if score < 35 else "Greed" if score > 65 else "Neutral"
+    filled = round(score / 10)
+    color = {"Fear": "\U0001F7E5", "Greed": "\U0001F7E9", "Neutral": "\U0001F7E8"}[label]
+    return score, f"{color * filled}{chr(0x2B1C) * (10 - filled)} {score}/100 {label}"
+
+
+def mindset(score, calendar):
+    """One psychology tip that fits the current conditions."""
+    now = datetime.now(LOCAL)
+    if any(0 < (datetime.fromisoformat(e["date"]) - now).total_seconds() < 4 * 3600 for e in calendar):
+        return "Big news is close. The first spike often tempts a rushed entry. Waiting is a decision too."
+    if score is not None and score < 35:
+        return "Fear is high. Don't panic sell or chase the drop, and don't buy just because it looks cheap."
+    if score is not None and score > 65:
+        return "Greed is high. Fear of missing out leads to late entries. Stick to your plan."
+    return "No strong emotion in the market. Don't force a trade out of boredom."
+
+
 def check(state):
     now = datetime.now(LOCAL)
     updates = []
 
-    pending = state.get("pending_updates", [])
-    remaining = pending[:]
-    for update in pending:
-        try:
-            send(update)
-            remaining.pop(0)
-        except Exception as error:
-            print(f"pending Telegram update failed: {type(error).__name__}")
-            break
-    if remaining:
-        state["pending_updates"] = remaining
-    else:
-        state.pop("pending_updates", None)
+    flush(state)
 
     p = safe(price)
     calendar = state.get("calendar", [])
@@ -383,22 +409,8 @@ def check(state):
             updates.append(result[1])
         state["signal"] = result[0]
 
-    if updates:
-        state["pending_updates"] = state.get("pending_updates", []) + updates
-
-    if state.get("pending_updates"):
-        remaining = state["pending_updates"][:]
-        for update in state["pending_updates"]:
-            try:
-                send(update)
-                remaining.pop(0)
-            except Exception as error:
-                print(f"Telegram update failed: {type(error).__name__}")
-                break
-        if remaining:
-            state["pending_updates"] = remaining
-        else:
-            state.pop("pending_updates", None)
+    state["pending_updates"] = state.get("pending_updates", []) + updates
+    flush(state)
 
     today = now.date().isoformat()
     manual = os.getenv("GITHUB_EVENT_NAME") == "workflow_dispatch"  # Run workflow button
@@ -423,16 +435,22 @@ def check(state):
             tech = technical(call.splitlines()[0])
         except Exception as error:
             print(f"technical failed: {type(error).__name__}: {error}")
-        parts = [f"\U0001F4C5 <b>GOLD DAILY | {now:%a %d %b %Y}</b>",
-                 f"\U0001F4B0 <b>${p:,.2f}</b> per oz" if p else "Price unavailable",
-                 call,
-                 tech or "Technical: unavailable",
-                 zones or "Levels: unavailable",
-                 "\u23f0 <b>Key US events (Addis time)</b>\n"
-                 + ("\n".join("\u2022 " + html.escape(event_text(e)) for e in upcoming)
-                    or "None found"),
-                 "\U0001F4F0 <b>News</b>\n" + ("\n".join(links) or "Unavailable"),
-                 "<i>Rule-based estimate, not financial advice.</i>"]
+        feeling = safe(lambda: mood(p)) if p else None
+        last = state.get("daily_price")
+        move = f" ({(p - last) / last * 100:+.2f}%)" if p and last else ""
+        key_levels = [x for x in (zones or "").split("\n") if x.startswith(("Resistance", "Support"))]
+        parts = [f"\U0001F4C5 <b>GOLD | {now:%a %d %b}</b>",
+                 f"\U0001F4B0 <b>${p:,.2f}</b>{move}" if p else "Price unavailable",
+                 "\n".join([
+                     "\U0001F9ED Fundamentals: <b>" + call.splitlines()[0].split(": ", 1)[1],
+                     tech.splitlines()[0] if tech else "Technical: unavailable"]),
+                 "\U0001F321 <b>Mood</b>\n" + (feeling[1] if feeling else "Unavailable"),
+                 "\n".join(key_levels) or "Levels: unavailable",
+                 "\n".join("\u23f0 " + html.escape(event_text(e)) for e in upcoming[:2]),
+                 "\n".join(links[:3]),
+                 "\U0001F9E0 " + mindset(feeling[0] if feeling else None, calendar),
+                 "<i>Tap Gold for details. Not financial advice.</i>"]
+        parts = [x for x in parts if x]
         send("\n\n".join(parts))
         state["daily"] = today
         if p:
@@ -611,6 +629,12 @@ def handle(message, state):
               or "Nothing found in your notes.")
     elif command == "/backtest":
         reply(backtest())
+    elif command == "/mind":
+        feeling = safe(lambda: mood(price()))
+        reply((feeling[1] + "\n\n" if feeling else "")
+              + "\U0001F9E0 " + mindset(feeling[0] if feeling else None, state.get("calendar", []))
+              + "\n\nBefore any trade: Do I have a stop loss? Is the risk 0.5% or less? "
+              "Am I trying to win back a loss?")
     elif command == "/risk":
         reply("Risk at most 0.5% per trade. Stop for the day after losing 1%.")
     else:
