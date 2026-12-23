@@ -185,10 +185,14 @@ KEYBOARD = json.dumps({"keyboard": [names[0:3], names[3:6], names[6:]],
 
 
 def reply(text):
-    requests.post(f"https://api.telegram.org/bot{TOKEN}/sendMessage",
-                  data={"chat_id": CHAT_ID, "text": text, "parse_mode": "HTML",
-                        "disable_web_page_preview": True, "reply_markup": KEYBOARD},
-                  timeout=30).raise_for_status()
+    response = requests.post(f"https://api.telegram.org/bot{TOKEN}/sendMessage",
+                             data={"chat_id": CHAT_ID, "text": text, "parse_mode": "HTML",
+                                   "disable_web_page_preview": True, "reply_markup": KEYBOARD},
+                             timeout=30)
+    response.raise_for_status()
+    payload = response.json()
+    if not payload.get("ok"):
+        raise RuntimeError(payload.get("description", "Telegram rejected the notification"))
 
 
 def safe(fn):
@@ -205,19 +209,20 @@ KEYWORDS = re.compile(r"\b(fed|fomc|powell|inflation|cpi|pce|payrolls?|jobs|rate
 
 def fundamental_alerts(state):
     """Push new headlines and new economic data as soon as a run sees them."""
+    updates = []
     items = safe(lambda: news(30))
     if items:
         seen = state.get("seen")
         fresh = [(t, u) for t, u in items if t and KEYWORDS.search(t) and t not in (seen or [])]
         if seen is not None and fresh:  # first run only remembers, to avoid a flood
-            send("\U0001F6A8 <b>New fundamental news</b>\n" + "\n".join(
+            updates.append("\U0001F6A8 <b>New fundamental news</b>\n" + "\n".join(
                 f'\u2022 <a href="{html.escape(u)}">{html.escape(t[:70])}</a>'
                 for t, u in fresh[:3]))
             fresh = fresh[:3]  # the rest go in the next run
         state["seen"] = ((seen or []) + [t for t, _ in fresh])[-300:]
 
     if time.time() - state.get("data_at", 0) < 3600 * 3:
-        return
+        return updates
     state["data_at"] = time.time()
     for name, series in [("US real yield (10Y)", "DFII10"), ("US dollar index", "DTWEXBGS")]:
         try:
@@ -228,8 +233,9 @@ def fundamental_alerts(state):
         old = state.get(series)
         if old is not None and round(value, 4) != old:
             effect = "bad for gold" if value > old else "good for gold"
-            send(f"\U0001F4E2 <b>New data: {name}</b>\n{old:.2f} \u2192 {value:.2f} ({effect})")
+            updates.append(f"\U0001F4E2 <b>New data: {name}</b>\n{old:.2f} \u2192 {value:.2f} ({effect})")
         state[series] = round(value, 4)
+    return updates
 
 
 def candles(rng, interval):
@@ -323,6 +329,22 @@ def base_signal(p, state):
 
 def check(state):
     now = datetime.now(LOCAL)
+    updates = []
+
+    pending = state.get("pending_updates", [])
+    remaining = pending[:]
+    for update in pending:
+        try:
+            send(update)
+            remaining.pop(0)
+        except Exception as error:
+            print(f"pending Telegram update failed: {type(error).__name__}")
+            break
+    if remaining:
+        state["pending_updates"] = remaining
+    else:
+        state.pop("pending_updates", None)
+
     p = safe(price)
     calendar = state.get("calendar", [])
     if time.time() - state.get("calendar_at", 0) > 3600 * 4:  # feed limits requests
@@ -336,7 +358,10 @@ def check(state):
         if last is None:
             state["price"] = p
         elif abs(p - last) / last * 100 >= MOVE_ALERT:
-            send(f"Gold moved {(p - last) / last * 100:+.2f}% to ${p:,.2f}")
+            updates.append(
+                f"\U0001F4B0 <b>Gold price update</b>\n"
+                f"${last:,.2f} \u2192 ${p:,.2f} ({(p - last) / last * 100:+.2f}%)"
+            )
             state["price"] = p
 
     warned = state.setdefault("warned", [])
@@ -344,17 +369,36 @@ def check(state):
         minutes = (datetime.fromisoformat(e["date"]) - now).total_seconds() / 60
         key = e["title"] + e["date"]
         if 0 < minutes <= 60 and key not in warned:
-            send("Event within 1 hour:\n" + event_text(e))
+            updates.append("\u23f0 <b>Event within 1 hour</b>\n" + event_text(e))
             warned.append(key)
 
-    fundamental_alerts(state)
+    updates.extend(fundamental_alerts(state))
 
+    if p:
+        track(p, state)
     safe(lambda: commands(p, state))
     result = safe(lambda: signal(p, state)) if p else None
     if result and result[0] != state.get("signal"):
         if result[0] != "WAIT":
-            send(result[1])
+            updates.append(result[1])
         state["signal"] = result[0]
+
+    if updates:
+        state["pending_updates"] = state.get("pending_updates", []) + updates
+
+    if state.get("pending_updates"):
+        remaining = state["pending_updates"][:]
+        for update in state["pending_updates"]:
+            try:
+                send(update)
+                remaining.pop(0)
+            except Exception as error:
+                print(f"Telegram update failed: {type(error).__name__}")
+                break
+        if remaining:
+            state["pending_updates"] = remaining
+        else:
+            state.pop("pending_updates", None)
 
     today = now.date().isoformat()
     manual = os.getenv("GITHUB_EVENT_NAME") == "workflow_dispatch"  # Run workflow button
@@ -461,15 +505,17 @@ def signal(p, state):
     return side, text
 
 
-def track(p):
+def track(p, state):
     for row, side, sl, tp in db.execute(
             "select rowid,side,sl,tp from signals where result is null").fetchall():
         sign = 1 if side == "BUY" else -1
         result = 2 if (p - tp) * sign >= 0 else -1 if (p - sl) * sign <= 0 else None
         if result:
+            state["pending_updates"] = state.get("pending_updates", []) + [
+                f"\U0001F3AF <b>Signal closed: {side}</b>\nResult: {result:+d}R"
+            ]
             db.execute("update signals set result=? where rowid=?", (result, row))
             db.commit()
-            send(f"Signal closed: {side} {result:+d}R")
 
 
 def backtest():
@@ -573,9 +619,15 @@ def handle(message, state):
 
 def commands(p, state, wait=0):
     if p:
-        track(p)
-    updates = requests.get(f"{API}/getUpdates", params={"offset": state.get("offset", 0),
-                           "timeout": wait}, timeout=wait + 30).json().get("result", [])
+        track(p, state)
+    response = requests.get(f"{API}/getUpdates",
+                            params={"offset": state.get("offset", 0), "timeout": wait},
+                            timeout=wait + 30)
+    response.raise_for_status()
+    payload = response.json()
+    if not payload.get("ok"):
+        raise RuntimeError(payload.get("description", "Telegram getUpdates failed"))
+    updates = payload.get("result", [])
     answered = set()
     for update in updates:
         state["offset"] = update["update_id"] + 1
@@ -638,6 +690,8 @@ if __name__ == "__main__":
                 json.dump(state, f)
         except Exception as error:
             print(f"Check failed: {type(error).__name__}")
+            with open(STATE_FILE, "w") as f:
+                json.dump(state, f)
             if once:
                 raise SystemExit(1)
             time.sleep(30)
